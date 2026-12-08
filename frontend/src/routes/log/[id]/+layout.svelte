@@ -12,6 +12,7 @@
 	import ToolLinks from '$lib/components/shared/ToolLinks.svelte';
 	import FlightSummaryHeader from '$lib/components/viewer/FlightSummaryHeader.svelte';
 	import FlightModeTimeline from '$lib/components/viewer/FlightModeTimeline.svelte';
+	import FlightNotePanel from '$lib/components/viewer/FlightNotePanel.svelte'; // FireDrone
 	import PlotBuilderPanel from '$lib/components/viewer/PlotBuilderPanel.svelte';
 	import { buildQgcParamsFile, downloadTextFile } from '$lib/utils/paramExport';
 
@@ -200,6 +201,7 @@
 			<div class="flex-1 flex flex-col min-w-0 {activeTab === '/map' ? 'min-h-0 overflow-hidden' : ''}">
 				<!-- Panel content (from child route) -->
 				<div class="{activeTab === '/map' ? 'flex-1 flex flex-col min-h-0' : ''} p-3 sm:p-4 space-y-4 overflow-x-hidden">
+					{#if activeTab === ''}<FlightNotePanel logId={logRecord.id} />{/if}
 					{@render children()}
 				</div>
 			</div>
