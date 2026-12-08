@@ -1,22 +1,24 @@
 //! FireDrone: serving the built web app (`--static-dir`), the links to
-//! other tools that its navigation shows (`--nav-link`), and display names
-//! for vehicle names (`--vehicle-names-url`).
+//! other tools that its navigation shows (`--nav-link`), display names
+//! for vehicle names (`--vehicle-names-url`), and the AI notes on flights
+//! that FireDrone Fleet writes (`--notes-url`).
 
 use axum::{
-    extract::{Request, State},
+    extract::{Path as UrlPath, Request, State},
     http::{header, HeaderValue},
     middleware::{self, Next},
     response::Response,
     routing::get,
     Json, Router,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tower_http::services::{ServeDir, ServeFile};
+use uuid::Uuid;
 
 /// A link to another tool, shown in the web app's navigation.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -162,6 +164,139 @@ impl VehicleNames {
 /// `--vehicle-names-url`.
 async fn vehicle_names(State(names): State<Arc<VehicleNames>>) -> Json<HashMap<String, String>> {
     Json((*names.get().await).clone())
+}
+
+/// The AI note on one flight, as FireDrone Fleet hands it out
+/// (`/api/flight-notes/<log id>`): what Claude made of the flight's flags and
+/// numbers, already checked by fleet against the flight's data. Only these
+/// fields are passed on to the web app; anything else fleet sends is dropped.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct FlightNote {
+    /// nothing_notable, worth_a_look or problem
+    pub verdict: String,
+    #[serde(default)]
+    pub verdict_text: String,
+    pub headline: String,
+    #[serde(default)]
+    pub findings: Vec<NoteFinding>,
+    #[serde(default)]
+    pub suggestions: Vec<NoteSuggestion>,
+    #[serde(default)]
+    pub model: String,
+    /// Unix seconds
+    #[serde(default)]
+    pub written_at: i64,
+    /// The drone's page in fleet, where the note is shown with what it was
+    /// written from. Passed on only if it is a web link.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct NoteFinding {
+    pub title: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub confidence: String,
+    #[serde(default)]
+    pub explanation: String,
+    #[serde(default)]
+    pub check: String,
+    /// The numbers, messages and changes of the flight the finding is about
+    #[serde(default)]
+    pub evidence: Vec<NoteEvidence>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct NoteEvidence {
+    pub label: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub more: String,
+}
+
+/// A parameter change the note suggests. Never applied by anything.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct NoteSuggestion {
+    pub parameter: String,
+    #[serde(default)]
+    pub current: String,
+    #[serde(default)]
+    pub suggested: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub confidence: String,
+}
+
+/// Where the notes come from: `<url>/<log id>` answers with a [`FlightNote`],
+/// or 404 if the log has none (FireDrone Fleet on the Docker network). Asked
+/// each time a log's page is opened; nothing is kept here.
+pub struct FlightNotes {
+    url: Option<String>,
+    client: reqwest::Client,
+}
+
+impl FlightNotes {
+    pub fn new(url: Option<String>) -> Self {
+        FlightNotes {
+            url: url.map(|u| u.trim_end_matches('/').to_string()),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .expect("HTTP client"),
+        }
+    }
+
+    /// The note on this log, if there is one. No note, no `--notes-url` and
+    /// fleet not answering all look the same to the page: it shows none.
+    pub async fn get(&self, id: Uuid) -> Option<FlightNote> {
+        let url = format!("{}/{id}", self.url.as_ref()?);
+        let res = match self.client.get(&url).send().await {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::warn!("flight note from {url}: {e}");
+                return None;
+            }
+        };
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return None;
+        }
+        let note = match res.error_for_status() {
+            Ok(res) => res.json::<FlightNote>().await,
+            Err(e) => Err(e),
+        };
+        match note {
+            Ok(mut note) => {
+                // the URL ends up in an href
+                note.url = note
+                    .url
+                    .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+                Some(note)
+            }
+            Err(e) => {
+                tracing::warn!("flight note from {url}: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// `GET /api/logs/{id}/note`: the AI note on the log, or `null`. Merge it
+/// into the app's router next to [`router`].
+pub fn notes_router(notes: Arc<FlightNotes>) -> Router {
+    Router::new()
+        .route("/api/logs/{id}/note", get(flight_note).with_state(notes))
+        .layer(middleware::from_fn(cache_control))
+}
+
+async fn flight_note(
+    State(notes): State<Arc<FlightNotes>>,
+    UrlPath(id): UrlPath<Uuid>,
+) -> Json<Option<FlightNote>> {
+    Json(notes.get(id).await)
 }
 
 /// Files under `/_app/immutable/` have the content hash in their name and can

@@ -1,6 +1,6 @@
 //! FireDrone: the web app router (`webapp::router`): nav links, vehicle
 //! names, the static files with their fallback to index.html, and the cache
-//! headers.
+//! headers; and the AI notes on flights (`webapp::notes_router`).
 
 use flight_review_server::webapp::{self, NavLink};
 
@@ -113,4 +113,83 @@ async fn test_vehicle_names() {
     );
     let gone = webapp::router(None, vec![], Some(format!("{fleet}/nothing-here")));
     assert_eq!(names(gone).await, serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn test_flight_notes() {
+    const LOG: &str = "0b9a4f0e-1f0e-4c56-9d3a-2f6f1c1d7a10";
+    const OTHER: &str = "0b9a4f0e-1f0e-4c56-9d3a-2f6f1c1d7a11";
+    const BROKEN: &str = "0b9a4f0e-1f0e-4c56-9d3a-2f6f1c1d7a12";
+    // stands in for FireDrone Fleet's /api/flight-notes/<log id>
+    let fleet = serve(axum::Router::new().route(
+        "/api/flight-notes/{id}",
+        axum::routing::get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            use axum::response::IntoResponse;
+            match id.as_str() {
+                LOG => axum::Json(serde_json::json!({
+                    "verdict": "problem", "verdict_text": "problem",
+                    "headline": "Visual odometry stopped and the failsafe fired.",
+                    "findings": [{
+                        "title": "VIO dropout", "severity": "problem", "confidence": "high",
+                        "explanation": "The gap was longer than the timeout.", "check": "",
+                        "evidence": [{"label": "Longest gap in visual odometry", "value": "8198 ms", "more": ""}],
+                        "what_claude_was_sent": "not for the page"
+                    }],
+                    "suggestions": [{"parameter": "COM_LOW_BAT_ACT", "current": "0", "suggested": "2",
+                                     "reason": "Land on a low battery.", "confidence": "medium"}],
+                    "model": "claude-opus-5-5", "written_at": 1796700000,
+                    "url": "javascript:alert(1)", "input_tokens": 12706
+                }))
+                .into_response(),
+                BROKEN => axum::Json(serde_json::json!({"headline": 7})).into_response(),
+                _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+            }
+        }),
+    ))
+    .await;
+    let note = |url: Option<String>, id: &'static str| async move {
+        let base = serve(webapp::notes_router(std::sync::Arc::new(
+            webapp::FlightNotes::new(url),
+        )))
+        .await;
+        let res = reqwest::get(format!("{base}/api/logs/{id}/note"))
+            .await
+            .unwrap();
+        assert_eq!(cache_control(&res), "no-cache");
+        (
+            res.status().as_u16(),
+            res.json::<serde_json::Value>().await.ok(),
+        )
+    };
+    let url = Some(format!("{fleet}/api/flight-notes/"));
+
+    // the fields the page shows, and no others; a URL that isn't a web link is left out
+    let (status, body) = note(url.clone(), LOG).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body.unwrap(),
+        serde_json::json!({
+            "verdict": "problem", "verdict_text": "problem",
+            "headline": "Visual odometry stopped and the failsafe fired.",
+            "findings": [{
+                "title": "VIO dropout", "severity": "problem", "confidence": "high",
+                "explanation": "The gap was longer than the timeout.", "check": "",
+                "evidence": [{"label": "Longest gap in visual odometry", "value": "8198 ms", "more": ""}]
+            }],
+            "suggestions": [{"parameter": "COM_LOW_BAT_ACT", "current": "0", "suggested": "2",
+                             "reason": "Land on a low battery.", "confidence": "medium"}],
+            "model": "claude-opus-5-5", "written_at": 1796700000, "url": null
+        })
+    );
+    // no note on the log, an answer that isn't a note, fleet not answering, not configured: null
+    for (url, id) in [
+        (url.clone(), OTHER),
+        (url.clone(), BROKEN),
+        (Some("http://127.0.0.1:9/api/flight-notes".to_string()), LOG),
+        (None, LOG),
+    ] {
+        assert_eq!(note(url, id).await, (200, Some(serde_json::Value::Null)));
+    }
+    // only log IDs reach fleet
+    assert_eq!(note(url, "..%2Fdrone-names").await.0, 400);
 }

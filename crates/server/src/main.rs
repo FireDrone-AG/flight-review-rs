@@ -80,6 +80,12 @@ struct ServeConfig {
     #[arg(long, env = "FLIGHT_REVIEW_VEHICLE_NAMES_URL")]
     vehicle_names_url: Option<String>,
 
+    /// Where the AI notes on flights come from: `<this>/<log id>` answers
+    /// with the note as JSON or 404, e.g. FireDrone Fleet's
+    /// `http://fleet:8000/api/flight-notes`. The log's page then shows it.
+    #[arg(long, env = "FLIGHT_REVIEW_NOTES_URL")]
+    notes_url: Option<String>,
+
     /// Serve a read-only MCP endpoint at /mcp, so AI assistants can read
     /// public logs (see `mcp.rs`). It has no sign-in of its own: only behind
     /// a proxy that authenticates every request and sets --mcp-user-header.
@@ -192,13 +198,18 @@ async fn run_server(config: ServeConfig) {
     if let Some(ref url) = config.vehicle_names_url {
         tracing::info!("vehicle names: {url}");
     }
+    if let Some(ref url) = config.notes_url {
+        tracing::info!("flight notes: {url}");
+    }
+    let notes = Arc::new(webapp::FlightNotes::new(config.notes_url));
     let names = Arc::new(webapp::VehicleNames::new(config.vehicle_names_url));
-    let mut app =
-        flight_review_server::build_router(state.clone()).merge(webapp::router_with_names(
+    let mut app = flight_review_server::build_router(state.clone())
+        .merge(webapp::router_with_names(
             config.static_dir.as_deref(),
             config.nav_links,
             names.clone(),
-        ));
+        ))
+        .merge(webapp::notes_router(notes));
 
     // FireDrone: read-only MCP endpoint
     if config.mcp {
