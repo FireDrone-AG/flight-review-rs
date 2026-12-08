@@ -1,14 +1,18 @@
 <!-- FireDrone: the AI note on this flight, if FireDrone Fleet wrote one
      (see $lib/utils/flightNote). Folded to its headline; nothing without a note. -->
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { type FlightNote, getFlightNote, verdictStyle, evidenceText } from '$lib/utils/flightNote';
 
 	let { logId } = $props<{ logId: string }>();
 	let note = $state<FlightNote | null>(null);
 
-	onMount(async () => {
-		note = await getFlightNote(logId);
+	// again when another log is opened in the same page, and never one log's note under another
+	$effect(() => {
+		const id = logId;
+		note = null;
+		getFlightNote(id).then((n) => {
+			if (id === logId) note = n;
+		});
 	});
 
 	const written = $derived(note?.written_at ? new Date(note.written_at * 1000).toLocaleDateString() : '');
